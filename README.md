@@ -62,3 +62,11 @@ Setup instructions will be added after checking this app's `package.json`, suppo
 ## Scope
 
 The screens above describe the dashboard interface. A visible control is not a claim that its backend workflow has been tested in every case. Platform-health cards are not an uptime guarantee, and the settings interface is not a claim of deployed AI functionality.
+
+
+##Email
+admin@shefaa.com
+
+
+##Password
+Admin123456
