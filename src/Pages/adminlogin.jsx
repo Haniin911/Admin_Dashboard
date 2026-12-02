@@ -63,7 +63,6 @@ export default function AdminLogin({ onLogin = () => {} }) {
             });
 
             const data = await res.json();
-            console.log("LOGIN RESPONSE:", data);
 
             if (!res.ok) {
                 setError(data?.message || "Invalid credentials. Please try again.");

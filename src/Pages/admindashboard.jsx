@@ -85,12 +85,28 @@ function staleFor(path) {
   return 30_000; // lists: users, doctors, orders, billing...
 }
 
+async function parseError(r) {
+  const body = await r.json().catch(() => ({}));
+  const e = new Error(body.message || `HTTP ${r.status}`);
+  e.status = r.status;
+  return e;
+}
+
+// the backend answers 401/403 for a missing, invalid or expired token
+function handleAuthFail(status) {
+  if (status === 401 || status === 403) {
+    queryClient.clear();
+    sessionStorage.clear();
+    window.location.reload();
+  }
+}
+
 async function apiGet(path) {
   const token = sessionStorage.getItem("accessToken");
   const r = await fetch(BASE + path, {
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
   });
-  if (!r.ok) { const e = new Error(`HTTP ${r.status}`); e.status = r.status; throw e; }
+  if (!r.ok) { const e = await parseError(r); handleAuthFail(e.status); throw e; }
   return r.json();
 }
 
@@ -121,7 +137,7 @@ async function apiPost(path, method = "POST", body = null) {
   };
   if (body) opts.body = JSON.stringify(body);
   const r = await fetch(BASE + path, opts);
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  if (!r.ok) { const e = await parseError(r); handleAuthFail(e.status); throw e; }
   const json = await r.json();
   queryClient.invalidateQueries({ queryKey: ["admin"] }); // data changed -> mark everything stale
   return json;
@@ -1823,66 +1839,99 @@ function FbSectionLabel({ children }) {
 }
 
 /* ─── SETTINGS ───────────────────────────────────────────────────────────── */
+const SETTING_KEYS = ["maintenance", "registrations", "email", "sms", "ai", "docLicense", "pharmaLicense", "patientId", "twoFa"];
+
+// defined outside SettingsScreen so it is not re-created on every render (keeps the toggle animation)
+function ToggleRow({ on, onChange, label, sub }) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "13px 0", borderBottom: `1px solid ${C.border}` }}>
+      <div>
+        <div style={{ fontSize: 13, fontWeight: 600, color: C.text }}>{label}</div>
+        {sub && <div style={{ fontSize: 11, color: C.textMuted, marginTop: 2 }}>{sub}</div>}
+      </div>
+      <Toggle on={on} onChange={onChange} />
+    </div>
+  );
+}
+
 function SettingsScreen({ addToast }) {
   const { data: settingsData, loading, error, refetch } = useApi("/settings");
   const [toggles, setToggles] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
 
-  useEffect(() => {
-    if (settingsData) {
-      const { _id, __v, createdAt, updatedAt, ...rest } = settingsData;
-      setToggles(rest);
-    }
-  }, [settingsData]);
+  // the server copy, normalised to booleans (supports both { ...settings } and { settings })
+  const serverState = settingsData
+    ? Object.fromEntries(SETTING_KEYS.map(k => [k, !!(settingsData.settings ?? settingsData)[k]]))
+    : null;
 
+  useEffect(() => { if (serverState) setToggles(serverState); }, [settingsData]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const dirty = !!(toggles && serverState && SETTING_KEYS.some(k => toggles[k] !== serverState[k]));
   const toggle = (k) => setToggles(p => ({ ...p, [k]: !p[k] }));
 
   const handleSave = async () => {
     setSaving(true);
-    try { await apiPost("/settings", "PATCH", toggles); addToast("Settings saved successfully", "success"); refetch(); }
-    catch (e) { addToast("Error saving settings: " + e.message, "error"); }
+    try {
+      const payload = Object.fromEntries(SETTING_KEYS.map(k => [k, !!toggles[k]]));
+      await apiPost("/settings", "PATCH", payload);
+      addToast("Settings saved successfully", "success");
+      refetch();
+    } catch (e) { addToast("Error saving settings: " + e.message, "error"); }
     finally { setSaving(false); }
   };
 
+  const handleReset = () => setToggles(serverState);
+
   const handleCleanup = async () => {
-    if (!window.confirm("Run system cleanup? This deletes appointments older than 90 days and reviews without ratings.")) return;
-    try { const res = await apiPost("/cleanup", "POST"); addToast(res.message || "Cleanup complete", "success"); }
-    catch (e) { addToast("Error: " + e.message, "error"); }
+    setCleaning(true);
+    try {
+      // dry run first: the backend only counts what would be deleted
+      const preview = await apiPost("/cleanup?dryRun=true", "POST");
+      if (preview.dryRun !== true) {
+        addToast("Backend does not support dry-run yet. Cleanup cancelled for safety.", "error");
+        return;
+      }
+      if (!preview.appointments && !preview.reviews) { addToast("Nothing to clean up", "info"); return; }
+      if (!window.confirm(`This will permanently delete ${preview.appointments} appointment(s) older than 90 days and ${preview.reviews} review(s) without ratings. Continue?`)) return;
+      const res = await apiPost("/cleanup", "POST");
+      addToast(res.message || "Cleanup complete", "success");
+    } catch (e) { addToast("Error: " + e.message, "error"); }
+    finally { setCleaning(false); }
   };
 
   if (loading) return <Spinner />;
   if (error) return <Err msg={error} />;
   if (!toggles) return <Spinner />;
 
-  const ToggleRow = ({ k, label, sub }) => (
-    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "13px 0", borderBottom: `1px solid ${C.border}` }}>
-      <div>
-        <div style={{ fontSize: 13, fontWeight: 600, color: C.text }}>{label}</div>
-        {sub && <div style={{ fontSize: 11, color: C.textMuted, marginTop: 2 }}>{sub}</div>}
-      </div>
-      <Toggle on={!!toggles[k]} onChange={() => toggle(k)} />
-    </div>
-  );
+  const row = (k, label, sub) => <ToggleRow key={k} on={!!toggles[k]} onChange={() => toggle(k)} label={label} sub={sub} />;
 
   return (
     <div style={{ animation: "fadeIn 0.4s ease" }}>
+      {toggles.maintenance && (
+        <div style={{ marginBottom: 14, padding: "12px 16px", background: C.amberLo, border: `1px solid ${C.amberBrd}`, borderRadius: 12, fontSize: 12.5, fontWeight: 600, color: C.text, display: "flex", alignItems: "center", gap: 8 }}>
+          <AlertTriangle size={16} color={C.amber} />
+          Maintenance mode is ON{dirty ? " (once saved)" : ""}: all non-admin users are blocked from the platform.
+        </div>
+      )}
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
         <div>
           <Card title="Platform Configuration">
-            <ToggleRow k="maintenance" label="Maintenance mode" sub="Take platform offline for all users" />
-            <ToggleRow k="registrations" label="New registrations" sub="Allow new user sign-ups" />
-            <ToggleRow k="email" label="Email notifications" sub="System emails to users" />
-            <ToggleRow k="sms" label="SMS alerts" sub="Booking & reminder SMS" />
-            <ToggleRow k="ai" label="AI suggestions" sub="Pharmacy & lab recommendations" />
+            {row("maintenance", "Maintenance mode", "Take platform offline for all non-admin users")}
+            {row("registrations", "New registrations", "Allow new user sign-ups")}
+            {row("email", "Email notifications", "Reminders and system emails to users")}
+            {row("sms", "SMS alerts", "Booking & reminder SMS")}
+            {row("ai", "AI suggestions", "Pharmacy & lab recommendations")}
           </Card>
           <Card title="Verification Requirements">
-            <ToggleRow k="docLicense" label="Doctor license check" />
-            <ToggleRow k="pharmaLicense" label="Pharmacy license check" />
-            <ToggleRow k="patientId" label="Patient ID verification" />
-            <ToggleRow k="twoFa" label="2FA for doctors" />
+            {row("docLicense", "Doctor license check")}
+            {row("pharmaLicense", "Pharmacy license check")}
+            {row("patientId", "Patient ID verification")}
+            {row("twoFa", "2FA for doctors")}
           </Card>
-          <div style={{ display: "flex", justifyContent: "flex-end" }}>
-            <Btn variant="primary" onClick={handleSave} disabled={saving}>{saving ? "Saving…" : "Save changes"}</Btn>
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <Btn variant="ghost" onClick={handleReset} disabled={!dirty || saving}>Discard</Btn>
+            <Btn variant="primary" onClick={handleSave} disabled={!dirty || saving}>{saving ? "Saving…" : "Save changes"}</Btn>
           </div>
         </div>
 
@@ -1890,13 +1939,13 @@ function SettingsScreen({ addToast }) {
           <Card title="Danger Zone">
             <div style={{ padding: 16, background: C.redLo, borderRadius: 12, border: `1px solid ${C.redBrd}` }}>
               <div style={{ fontSize: 13, fontWeight: 700, color: C.red, marginBottom: 4 }}>System Cleanup</div>
-              <div style={{ fontSize: 12, color: C.textMuted, marginBottom: 14 }}>Deletes appointments older than 90 days and reviews without ratings.</div>
-              <Btn variant="danger" onClick={handleCleanup}>Run cleanup</Btn>
+              <div style={{ fontSize: 12, color: C.textMuted, marginBottom: 14 }}>Deletes appointments older than 90 days and reviews without ratings. You will see exactly how many records are affected before confirming.</div>
+              <Btn variant="danger" onClick={handleCleanup} disabled={cleaning}>{cleaning ? "Checking…" : "Run cleanup"}</Btn>
             </div>
           </Card>
 
           <Card title="API Quick Reference">
-            {[["All users by role", "/users/role/doctor"], ["Pending verifications", "/users/pending"], ["System logs", "/logs"], ["Billing summary", "/billing/summary"]].map(([label, path]) => (
+            {[["All users by role", "/users/role/doctor"], ["Pending verifications", "/users/pending"], ["Billing summary", "/billing/summary"], ["Platform health", "/platform-health"]].map(([label, path]) => (
               <div key={path} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 0", borderBottom: `1px solid ${C.border}`, fontSize: 12 }}>
                 <span style={{ color: C.textMuted }}>{label}</span>
                 <code style={{ fontSize: 10, color: C.blue2, background: C.blue5, padding: "3px 8px", borderRadius: 6 }}>GET {path}</code>
@@ -1905,7 +1954,7 @@ function SettingsScreen({ addToast }) {
           </Card>
 
           <Card title="System Info">
-            {[["Platform", "Chefaa Admin v2.0"], ["Backend", "Node.js · Vercel"], ["Database", "MongoDB Atlas"], ["Billing Cycle", "Monthly (auto)"]].map(([k, v]) => (
+            {[["Platform", "Shefaa Admin v2.0"], ["Backend", "Node.js · Vercel"], ["Database", "MongoDB Atlas"], ["Billing Cycle", "Monthly"]].map(([k, v]) => (
               <div key={k} style={{ display: "flex", justifyContent: "space-between", padding: "8px 0", borderBottom: `1px solid ${C.border}`, fontSize: 12 }}>
                 <span style={{ color: C.textMuted }}>{k}</span>
                 <span style={{ color: C.text, fontWeight: 600 }}>{v}</span>
@@ -2216,7 +2265,7 @@ function AdminDashboardInner({ onLogout }) {
               </div>
               {!sidebarCollapsed && (
                 <div style={{ lineHeight: 1.05 }}>
-                  <div style={{ fontSize: 19, fontWeight: 800, color: C.blue2, letterSpacing: "-0.4px" }}>Chefaa</div>
+                  <div style={{ fontSize: 19, fontWeight: 800, color: C.blue2, letterSpacing: "-0.4px" }}>Shefaa</div>
                   <div style={{ fontSize: 9, color: C.textMuted, fontWeight: 700, letterSpacing: "1.6px", textTransform: "uppercase" }}>Admin Console</div>
                 </div>
               )}
@@ -2321,7 +2370,7 @@ function AdminDashboardInner({ onLogout }) {
 /* ─── EXPORT (provides the query cache to the whole dashboard) ───────────── */
 export default function AdminDashboard({ onLogout }) {
   const handleLogout = onLogout
-    ? () => { queryClient.clear(); try { localStorage.removeItem(NOTIFS_KEY); localStorage.removeItem(SEEN_KEY); } catch {} onLogout(); }   // never keep one admin's cached data after logout
+    ? () => { queryClient.clear(); sessionStorage.clear(); try { localStorage.removeItem(NOTIFS_KEY); localStorage.removeItem(SEEN_KEY); } catch {} onLogout(); }   // never keep one admin's cached data after logout
     : undefined;
   return (
     <QueryClientProvider client={queryClient}>
